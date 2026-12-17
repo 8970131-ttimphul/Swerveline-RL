@@ -5,10 +5,15 @@ import { getDailySeed } from '../sim/prng';
 import { createInitialVehicleState } from '../sim/physics';
 import { extractObservation, OBS_DIM } from './observations';
 import {
+  buildShadowCorridor,
+  createSteerSmoother,
   createTrainerState,
   evaluatePolicyRollout,
+  logitsToControlInput,
   recordPolicyRun,
+  recordThetaRun,
   stepTrainerGeneration,
+  warmupShadowPolicyFromGhost,
 } from './policy';
 import { verifyRecordedKeyRun } from './keyRecorder';
 import { buildExtensionFiles } from './extensionBuilder';
@@ -305,4 +310,113 @@ test('zero-allocation outState ping-pong matches standard stepVehiclePhysics bit
   assert.equal(fastCur.forwardSpeed, stdState.forwardSpeed);
   assert.equal(fastCur.gear, stdState.gear);
   assert.equal(fastCur.tippedOver, stdState.tippedOver);
+});
+
+test('ttimphul-v1.1 uses exact same observation and initial weights as ttimphul-v1.0', () => {
+  const track = generateTrack('DAILY-2026-12-14', 'daily');
+  const vehicle = createInitialVehicleState(track);
+  vehicle.x += 5;
+  vehicle.yaw += 0.25;
+
+  const v10Buf = new Float32Array(OBS_DIM);
+  const v11Buf = new Float32Array(OBS_DIM);
+  const v10Snap = extractObservation(vehicle, track, v10Buf, false, undefined, 0, false, 'ttimphul-v1.0');
+  const v11Snap = extractObservation(vehicle, track, v11Buf, false, undefined, 0, false, 'ttimphul-v1.1');
+
+  assert.deepEqual(Array.from(v11Buf), Array.from(v10Buf), 'v1.1 observation vector must match v1.0 exactly');
+  assert.deepEqual(v11Snap, v10Snap, 'v1.1 sensor snapshot must match v1.0 exactly');
+
+  const t10 = createTrainerState('standard', 77, 'ttimphul-v1.0');
+  const t11 = createTrainerState('standard', 77, 'ttimphul-v1.1');
+  assert.deepEqual(Array.from(t11.theta), Array.from(t10.theta), 'v1.1 initial weights must match v1.0 exactly');
+});
+
+test('ttimphul-v1.1 steering deadband and jitter filter eliminates alternating oscillation', () => {
+  const smoother = createSteerSmoother();
+  const logits = new Float32Array([0.9, 0, -0.5, -0.5]);
+
+  // Simulate rapid alternating steering logit jitter (+0.20 / -0.20 every tick)
+  let rawSwitches = 0;
+  let smoothSwitches = 0;
+  let prevRaw = 0;
+  let prevSmooth = 0;
+  for (let i = 0; i < 40; i++) {
+    logits[1] = i % 2 === 0 ? 0.2 : -0.2;
+    const rawIn = logitsToControlInput(logits);
+    const rawDir = (rawIn.right ? 1 : 0) - (rawIn.left ? 1 : 0);
+    if (i > 0 && rawDir !== prevRaw) rawSwitches++;
+    prevRaw = rawDir;
+
+    const smoothIn = logitsToControlInput(logits, smoother);
+    const smoothDir = (smoothIn.right ? 1 : 0) - (smoothIn.left ? 1 : 0);
+    if (i > 0 && smoothDir !== prevSmooth) smoothSwitches++;
+    prevSmooth = smoothDir;
+  }
+
+  assert.ok(rawSwitches >= 30, `Expected high raw jitter switches, got ${rawSwitches}`);
+  assert.equal(smoothSwitches, 0, 'Wider deadband + spike filter should eliminate left-right zig-zag');
+
+  // Also verify immediate release when turn signal settles back inside deadband (no hold overshoot)
+  logits[1] = 0.65;
+  assert.equal(logitsToControlInput(logits, smoother).right, true);
+  logits[1] = 0.0;
+  logitsToControlInput(logits, smoother);
+  assert.equal(logitsToControlInput(logits, smoother).right, false, 'Should release cleanly without multi-tick overshoot lock');
+});
+
+test('ttimphul-v1.1 trains with 8 rollouts (4 pairs Extra Turbo) and preserves deterministic key replay parity', () => {
+  const track = generateTrack('DAILY-2026-12-14', 'daily');
+  const trainer = createTrainerState('standard', 77, 'ttimphul-v1.1');
+
+  for (let g = 0; g < 16; g++) {
+    stepTrainerGeneration(trainer, track, 4);
+  }
+
+  assert.equal(trainer.modelId, 'ttimphul-v1.1');
+  assert.ok(trainer.bestProgress >= 0.35, `Expected v1.1 progress >= 0.35 with 8 rollouts, got ${trainer.bestProgress}`);
+
+  const { run, rollout } = recordThetaRun(
+    trainer.bestTheta,
+    track,
+    'standard',
+    trainer.generation,
+    'ttimphul-v1.1'
+  );
+  assert.equal(rollout.timeMs, run.timeMs);
+  const check = verifyRecordedKeyRun(run, track);
+  assert.equal(check.checkpointsPassed, rollout.checkpointsPassed);
+  assert.ok(check.driftMs <= 20);
+});
+
+test('shadow-v.1.0 builds WR corridor, runs MLP imitation warmup, and steps Extra Turbo batches', () => {
+  const track = generateTrack('DAILY-2026-12-14', 'daily');
+  const expertTrainer = createTrainerState('standard', 77, 'ttimphul-v1.0');
+  for (let g = 0; g < 12; g++) {
+    stepTrainerGeneration(expertTrainer, track, 4);
+  }
+  const { rollout: refRollout } = recordPolicyRun(expertTrainer, track);
+  const refFrames = (refRollout.trajectory ?? []).map((p, idx) => ({
+    t: idx * 0.05,
+    x: p.x,
+    y: p.y,
+    z: p.z,
+    yaw: p.yaw,
+    steerAngle: 0,
+    frenzyMode: p.frenzyMode,
+  }));
+
+  const shadowTrainer = createTrainerState('standard', 42, 'shadow-v.1.0');
+  warmupShadowPolicyFromGhost(shadowTrainer, track, { frames: refFrames });
+
+  assert.equal(shadowTrainer.modelId, 'shadow-v.1.0');
+  assert.ok(shadowTrainer.shadowCorridor && shadowTrainer.shadowCorridor.length >= 2, 'Shadow corridor should be populated');
+  assert.equal(
+    buildShadowCorridor({ frames: refFrames }).length,
+    shadowTrainer.shadowCorridor.length
+  );
+  assert.ok(shadowTrainer.bestProgress > 0.15, `Expected warmed shadow progress > 0.15, got ${shadowTrainer.bestProgress}`);
+
+  const stepRes = stepTrainerGeneration(shadowTrainer, track, 4);
+  assert.equal(stepRes.stats.generation, 1);
+  assert.ok(Number.isFinite(stepRes.stats.bestReward));
 });

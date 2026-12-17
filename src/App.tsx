@@ -16,6 +16,8 @@ import {
   PARAM_COUNT,
   type GenerationStats,
   type PolicyMode,
+  type RLModelId,
+  type TrainingAttempt,
 } from './rl/policy';
 import { ParallelTrainerPool } from './rl/trainerPool';
 import type { RecordedKeyRun } from './rl/keyRecorder';
@@ -37,6 +39,7 @@ import {
 import { downloadExtensionZip } from './rl/extensionBuilder';
 import { TrackViewport, type ViewportMode } from './components/TrackViewport';
 import { RewardChart } from './components/RewardChart';
+import { AttemptBrowser } from './components/AttemptBrowser';
 import { KeyRecorderView } from './components/KeyRecorderView';
 import { RecordsView, type LiveSyncStatus } from './components/RecordsView';
 import { ExtensionView } from './components/ExtensionView';
@@ -48,6 +51,7 @@ export default function App() {
   const [seed, setSeed] = useState<string>(() => getDailySeed());
   const [seedMode, setSeedMode] = useState<MapMode>('daily');
   const [seedInput, setSeedInput] = useState<string>(() => getDailySeed());
+  const [modelId, setModelId] = useState<RLModelId>('ttimphul-v1.1');
   const [policyMode, setPolicyMode] = useState<PolicyMode>('standard');
   const [pairsPerGen, setPairsPerGen] = useState<number>(12);
 
@@ -57,11 +61,14 @@ export default function App() {
   const [bestProgress, setBestProgress] = useState<number>(0);
   const [bestSpeed, setBestSpeed] = useState<number>(0);
   const [history, setHistory] = useState<GenerationStats[]>([]);
+  const [attempts, setAttempts] = useState<TrainingAttempt[]>([]);
+  const [branchIndex, setBranchIndex] = useState<number>(1);
+  const [previewAttemptId, setPreviewAttemptId] = useState<string | null>(null);
   const [bestTrajectory, setBestTrajectory] = useState<
     Array<{ x: number; y: number; z: number; yaw: number; frenzyMode: boolean }> | undefined
   >(undefined);
   const [weights, setWeights] = useState<Float32Array>(() =>
-    createInitialWeights(202612, 'standard')
+    createInitialWeights(202612, 'standard', 'ttimphul-v1.1')
   );
 
   const [viewportMode, setViewportMode] = useState<ViewportMode>('watch-ai');
@@ -180,6 +187,8 @@ export default function App() {
         setBestProgress(msg.bestProgress);
         setBestSpeed(msg.bestSpeed);
         setIsTraining(msg.running);
+        setAttempts(msg.attempts);
+        setBranchIndex(msg.branchIndex);
         if (msg.bestTheta && msg.bestTheta.length === PARAM_COUNT) {
           setWeights(msg.bestTheta);
         }
@@ -209,7 +218,7 @@ export default function App() {
     };
   }, []);
 
-  // Re-initialize trainer pool whenever track seed or policyMode changes
+  // Re-initialize trainer pool whenever track seed, policyMode, or modelId changes
   useEffect(() => {
     setIsTraining(false);
     setGeneration(0);
@@ -217,12 +226,24 @@ export default function App() {
     setBestProgress(0);
     setBestSpeed(0);
     setHistory([]);
+    setAttempts([]);
+    setBranchIndex(1);
+    setPreviewAttemptId(null);
     setBestTrajectory(undefined);
     setLastRecordedBanner(null);
-    setWeights(createInitialWeights(202612, policyMode));
 
-    poolRef.current?.init(track.seed, track.mode, policyMode, 202612);
-  }, [track.seed, track.mode, policyMode]);
+    const matchingGhost =
+      activeHumanGhost && activeHumanGhost.seed === track.seed ? activeHumanGhost : null;
+    poolRef.current?.init(track.seed, track.mode, policyMode, modelId, 202612, matchingGhost);
+  }, [track.seed, track.mode, policyMode, modelId]);
+
+  // Synchronize asynchronously loaded WR ghost into shadow-v.1.0 pool trainer & workers
+  useEffect(() => {
+    if (modelId !== 'shadow-v.1.0') return;
+    const matchingGhost =
+      activeHumanGhost && activeHumanGhost.seed === track.seed ? activeHumanGhost : null;
+    poolRef.current?.setShadowGhost(matchingGhost);
+  }, [activeHumanGhost, modelId, track.seed]);
 
   const handleToggleTrain = () => {
     if (!poolRef.current) return;
@@ -248,15 +269,39 @@ export default function App() {
     setBestProgress(0);
     setBestSpeed(0);
     setHistory([]);
+    setAttempts([]);
+    setBranchIndex(1);
+    setPreviewAttemptId(null);
     setBestTrajectory(undefined);
     setLastRecordedBanner(null);
-    setWeights(createInitialWeights(freshSeed, policyMode));
-    poolRef.current?.init(track.seed, track.mode, policyMode, freshSeed);
+    setWeights(createInitialWeights(freshSeed, policyMode, modelId));
+    const matchingGhost =
+      activeHumanGhost && activeHumanGhost.seed === track.seed ? activeHumanGhost : null;
+    poolRef.current?.init(track.seed, track.mode, policyMode, modelId, freshSeed, matchingGhost);
   };
 
   const handleRecordKeys = () => {
     poolRef.current?.record();
   };
+
+  const handlePreviewAttempt = (attemptId: string | null) => {
+    setPreviewAttemptId(attemptId);
+    if (attemptId !== null) {
+      setViewportMode('watch-ai');
+    }
+  };
+
+  const handleRecordAttempt = (attempt: TrainingAttempt) => {
+    poolRef.current?.recordTheta(attempt.theta, attempt.generation);
+  };
+
+  const previewAttempt = useMemo(
+    () => (previewAttemptId ? attempts.find((a) => a.id === previewAttemptId) ?? null : null),
+    [attempts, previewAttemptId]
+  );
+
+  const viewportWeights = previewAttempt ? previewAttempt.theta : weights;
+  const viewportTrajectory = previewAttempt ? previewAttempt.trajectory : bestTrajectory;
 
   const handleApplySeed = (e: React.FormEvent) => {
     e.preventDefault();
@@ -397,12 +442,14 @@ export default function App() {
             <div className="lg:col-span-8 space-y-4">
               <TrackViewport
                 track={track}
-                weights={weights}
+                weights={viewportWeights}
                 policyMode={policyMode}
+                modelId={previewAttempt?.modelId ?? modelId}
+                previewKey={previewAttempt?.id ?? null}
                 viewportMode={viewportMode}
                 replayRun={activeRunForExtension}
                 humanGhost={activeHumanGhost}
-                bestTrajectory={bestTrajectory}
+                bestTrajectory={viewportTrajectory}
                 onChangeViewportMode={setViewportMode}
                 onManualFinish={handleManualFinish}
               />
@@ -466,6 +513,15 @@ export default function App() {
                   </button>
                 </form>
               </div>
+
+              <AttemptBrowser
+                attempts={attempts}
+                modelId={modelId}
+                branchIndex={branchIndex}
+                previewAttemptId={previewAttempt?.id ?? null}
+                onPreviewAttempt={handlePreviewAttempt}
+                onRecordAttempt={handleRecordAttempt}
+              />
             </div>
 
             {/* Right Control Column: Offline RL Trainer & Telemetry */}
@@ -512,8 +568,52 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Policy Mode & Speed */}
+              {/* RL Model & Policy Mode */}
               <div className="space-y-3">
+                <div>
+                  <span className="block text-xs font-medium text-slate-400 mb-1.5">
+                    RL Model
+                  </span>
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-950 border border-slate-800">
+                    <button
+                      type="button"
+                      data-testid="model-v10-btn"
+                      onClick={() => setModelId('ttimphul-v1.0')}
+                      className={`py-1.5 px-2 rounded text-xs font-semibold font-mono-tabular transition-colors whitespace-nowrap ${
+                        modelId === 'ttimphul-v1.0'
+                          ? 'bg-slate-800 text-amber-400'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      ttimphul-v1.0
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="model-v11-btn"
+                      onClick={() => setModelId('ttimphul-v1.1')}
+                      className={`py-1.5 px-2 rounded text-xs font-semibold font-mono-tabular transition-colors whitespace-nowrap ${
+                        modelId === 'ttimphul-v1.1'
+                          ? 'bg-slate-800 text-emerald-400'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      ttimphul-v1.1
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="model-shadow-btn"
+                      onClick={() => setModelId('shadow-v.1.0')}
+                      className={`py-1.5 px-2 rounded text-xs font-semibold font-mono-tabular transition-colors whitespace-nowrap ${
+                        modelId === 'shadow-v.1.0'
+                          ? 'bg-slate-800 text-indigo-400'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      shadow-v.1.0
+                    </button>
+                  </div>
+                </div>
+
                 <div>
                   <span className="block text-xs font-medium text-slate-400 mb-1.5">
                     RL Policy Objective
@@ -554,6 +654,7 @@ export default function App() {
                     onChange={(e) => setPairsPerGen(Number(e.target.value))}
                     className="px-2.5 py-1 rounded-md bg-slate-950 border border-slate-700 text-xs font-mono-tabular text-slate-200"
                   >
+                    <option value={4}>8 rollouts (Extra Turbo)</option>
                     <option value={8}>16 rollouts (Turbo)</option>
                     <option value={12}>24 rollouts (Balanced)</option>
                     <option value={16}>32 rollouts (Deep)</option>

@@ -21,7 +21,13 @@ import {
 } from '../sim/raceSession';
 import { sampleTrackAt } from '../sim/trackGen';
 import type { BarrierObject, ControlInput, GhostRecording, TrackData, VehicleState } from '../sim/types';
-import { evaluateStepPolicy, type PolicyMode } from '../rl/policy';
+import {
+  createSteerSmoother,
+  evaluateStepPolicy,
+  resetSteerSmoother,
+  type PolicyMode,
+  type RLModelId,
+} from '../rl/policy';
 import { OBS_DIM, type SensorSnapshot } from '../rl/observations';
 import { buildRecordedKeyRun, KEY_BITS, type RecordedKeyRun } from '../rl/keyRecorder';
 import { formatTimeMs } from '../rl/benchmarks';
@@ -34,6 +40,8 @@ interface TrackViewportProps {
   track: TrackData;
   weights: Float32Array;
   policyMode: PolicyMode;
+  modelId: RLModelId;
+  previewKey?: string | null;
   viewportMode: ViewportMode;
   replayRun: RecordedKeyRun | null;
   humanGhost?: GhostRecording | null;
@@ -84,6 +92,8 @@ export function TrackViewport({
   track,
   weights,
   policyMode,
+  modelId,
+  previewKey = null,
   viewportMode,
   replayRun,
   humanGhost = null,
@@ -118,6 +128,7 @@ export function TrackViewport({
   const trackRef = useRef(track);
   const weightsRef = useRef(weights);
   const policyModeRef = useRef(policyMode);
+  const modelIdRef = useRef(modelId);
   const viewportModeRef = useRef(viewportMode);
   const replayRunRef = useRef(replayRun);
   const humanGhostRef = useRef<GhostRecording | null>(humanGhost);
@@ -128,6 +139,7 @@ export function TrackViewport({
   trackRef.current = track;
   weightsRef.current = weights;
   policyModeRef.current = policyMode;
+  modelIdRef.current = modelId;
   viewportModeRef.current = viewportMode;
   replayRunRef.current = replayRun;
   humanGhostRef.current = humanGhost;
@@ -147,10 +159,10 @@ export function TrackViewport({
     simRef.current.rebuildTrack?.(track);
   }, [track]);
 
-  // Reset car when mode or reset button triggers
+  // Reset car when mode, preview attempt, or reset button triggers
   useEffect(() => {
     simRef.current.resetSimulation?.();
-  }, [viewportMode, replayRun?.id, resetNonce]);
+  }, [viewportMode, replayRun?.id, previewKey, resetNonce]);
 
   // Update 3D racing line preview when bestTrajectory changes
   useEffect(() => {
@@ -239,6 +251,7 @@ export function TrackViewport({
     let latestKeyMask = 0;
 
     const obsBuf = new Float32Array(OBS_DIM);
+    const steerSmoother = createSteerSmoother();
     const keysHeld = new Set<string>();
     const camPos = new THREE.Vector3();
     const camLook = new THREE.Vector3();
@@ -282,6 +295,7 @@ export function TrackViewport({
       camInit = false;
       camRevBlend = 0;
       watchTippedTicks = 0;
+      resetSteerSmoother(steerSmoother);
       if (builtTrack) {
         for (const mat of builtTrack.checkpointBeacons) {
           mat.color.setHex(0xf59e0b);
@@ -475,7 +489,9 @@ export function TrackViewport({
               t,
               obsBuf,
               policyModeRef.current,
-              session.nextCheckpointIndex
+              session.nextCheckpointIndex,
+              modelIdRef.current,
+              steerSmoother
             );
             input = evalRes.input;
             latestSensors = evalRes.sensors;

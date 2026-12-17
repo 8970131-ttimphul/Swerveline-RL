@@ -1,26 +1,36 @@
 import { generateTrack } from '../sim/trackGen';
-import type { MapMode, TrackData } from '../sim/types';
+import type { GhostRecording, MapMode, TrackData } from '../sim/types';
 import {
   applyNesGenerationUpdate,
+  buildShadowCorridor,
+  computeShadowCorridorRelax,
   computeTrainingMaxTicks,
   createTrainerState,
   generateNesPairNoises,
   PARAM_COUNT,
+  prepareGenerationBatchPlan,
   recordPolicyRun,
+  recordThetaRun,
+  warmupShadowPolicyFromGhost,
   type GenerationStats,
   type PolicyMode,
+  type RLModelId,
   type RolloutResult,
   type TrainerState,
+  type TrainingAttempt,
 } from './policy';
 import type { RecordedKeyRun } from './keyRecorder';
 
 export interface PoolProgressPayload {
+  modelId: RLModelId;
   generation: number;
   bestTimeMs: number | null;
   bestProgress: number;
   bestReward: number;
   bestSpeed: number;
   bestTheta: Float32Array;
+  attempts: TrainingAttempt[];
+  branchIndex: number;
   stats?: GenerationStats;
   trajectory?: Array<{ x: number; y: number; z: number; yaw: number; frenzyMode: boolean }>;
   running: boolean;
@@ -81,7 +91,14 @@ export class ParallelTrainerPool {
     return this.workers.length;
   }
 
-  init(seed: string, mode: MapMode, policyMode: PolicyMode, seedNum: number = 202612) {
+  init(
+    seed: string,
+    mode: MapMode,
+    policyMode: PolicyMode,
+    modelId: RLModelId = 'ttimphul-v1.0',
+    seedNum: number = 202612,
+    shadowGhost?: GhostRecording | null
+  ) {
     this.running = false;
     this.epoch += 1;
     if (this.timerId !== null) {
@@ -92,12 +109,47 @@ export class ParallelTrainerPool {
     this.inFlight = false;
 
     this.track = generateTrack(seed, mode);
-    this.trainer = createTrainerState(policyMode, seedNum);
+    this.trainer = createTrainerState(policyMode, seedNum, modelId);
+
+    if (modelId === 'shadow-v.1.0' && shadowGhost && shadowGhost.frames.length >= 5) {
+      warmupShadowPolicyFromGhost(this.trainer, this.track, shadowGhost);
+    }
 
     for (const w of this.workers) {
-      w.postMessage({ type: 'init', seed, mode });
+      w.postMessage({
+        type: 'init',
+        seed,
+        mode,
+        shadowCorridor: this.trainer.shadowCorridor,
+      });
     }
     this.emitProgress();
+  }
+
+  setShadowGhost(shadowGhost: GhostRecording | null) {
+    if (!this.trainer || !this.track || this.trainer.modelId !== 'shadow-v.1.0') return;
+
+    if (!shadowGhost || shadowGhost.frames.length < 5) {
+      this.trainer.shadowCorridor = undefined;
+      for (const w of this.workers) {
+        w.postMessage({ type: 'setCorridor', shadowCorridor: undefined });
+      }
+      return;
+    }
+
+    if (this.trainer.generation === 0 && !this.running && !this.inFlight) {
+      warmupShadowPolicyFromGhost(this.trainer, this.track, shadowGhost);
+      this.emitProgress();
+    } else {
+      this.trainer.shadowCorridor = buildShadowCorridor(shadowGhost);
+    }
+
+    for (const w of this.workers) {
+      w.postMessage({
+        type: 'setCorridor',
+        shadowCorridor: this.trainer.shadowCorridor,
+      });
+    }
   }
 
   start(pairsPerGen: number) {
@@ -131,6 +183,19 @@ export class ParallelTrainerPool {
     this.onRecorded(run, rollout);
   }
 
+  recordTheta(theta: Float32Array, generation?: number) {
+    if (!this.track || !this.trainer) return;
+    const { run, rollout } = recordThetaRun(
+      theta,
+      this.track,
+      this.trainer.policyMode,
+      generation ?? this.trainer.generation,
+      this.trainer.modelId,
+      this.trainer.shadowCorridor
+    );
+    this.onRecorded(run, rollout);
+  }
+
   dispose() {
     this.running = false;
     this.epoch += 1;
@@ -148,12 +213,15 @@ export class ParallelTrainerPool {
   private emitProgress(stats?: GenerationStats, trajectory?: PoolProgressPayload['trajectory']) {
     if (!this.trainer) return;
     this.onProgress({
+      modelId: this.trainer.modelId,
       generation: this.trainer.generation,
       bestTimeMs: this.trainer.bestTimeMs,
       bestProgress: this.trainer.bestProgress,
       bestReward: this.trainer.bestReward,
       bestSpeed: this.trainer.bestSpeed,
       bestTheta: new Float32Array(this.trainer.bestTheta),
+      attempts: [...this.trainer.attempts],
+      branchIndex: this.trainer.branchIndex,
       stats,
       trajectory,
       running: this.running,
@@ -182,9 +250,9 @@ export class ParallelTrainerPool {
     this.inFlight = true;
     const runEpoch = this.epoch;
     const pairsCount = this.pairsPerGen;
-    const sigma = trainer.sigma;
     const maxTicks = computeTrainingMaxTicks(trainer);
-    const thetaSnapshot = new Float32Array(trainer.theta);
+    const corridorRelax = computeShadowCorridorRelax(trainer);
+    const plan = prepareGenerationBatchPlan(trainer, pairsCount);
     const noises = generateNesPairNoises(trainer, pairsCount);
 
     try {
@@ -207,11 +275,16 @@ export class ParallelTrainerPool {
               type: 'evalBatch',
               jobId,
               epoch: runEpoch,
-              theta: new Float32Array(thetaSnapshot),
-              sigma,
+              theta: new Float32Array(plan.mainTheta),
+              sigma: plan.mainSigma,
+              branchTheta: plan.branchTheta ? new Float32Array(plan.branchTheta) : undefined,
+              branchSigma: plan.branchSigma,
+              mainCount: plan.mainCount,
               policyMode: trainer.policyMode,
+              modelId: trainer.modelId,
               maxTicks,
               bestCheckpointsMs: trainer.bestCheckpointsMs,
+              corridorRelax,
               pairIndices,
               noisesFlat,
             },
@@ -235,12 +308,15 @@ export class ParallelTrainerPool {
       for (const batch of batchResults) {
         for (let k = 0; k < batch.pairIndices.length; k++) {
           const p = batch.pairIndices[k];
+          const isBranch = p >= plan.mainCount && plan.branchTheta !== undefined;
+          const base = isBranch ? plan.branchTheta! : plan.mainTheta;
+          const sigma = isBranch ? plan.branchSigma : plan.mainSigma;
           const eps = noises[p];
           const candPlus = new Float32Array(PARAM_COUNT);
           const candMinus = new Float32Array(PARAM_COUNT);
           for (let i = 0; i < PARAM_COUNT; i++) {
-            candPlus[i] = thetaSnapshot[i] + sigma * eps[i];
-            candMinus[i] = thetaSnapshot[i] - sigma * eps[i];
+            candPlus[i] = base[i] + sigma * eps[i];
+            candMinus[i] = base[i] - sigma * eps[i];
           }
           pairRollouts[p] = {
             plus: batch.plusResults[k],
@@ -257,7 +333,8 @@ export class ParallelTrainerPool {
         pairsCount,
         noises,
         pairRollouts,
-        true
+        true,
+        plan
       );
 
       this.emitProgress(stats, bestRollout.trajectory);
